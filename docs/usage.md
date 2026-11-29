@@ -31,7 +31,7 @@ La compilación de `llama-cpp-python` puede requerir las herramientas de compila
 Por defecto se busca este archivo en la raíz del proyecto:
 
 ```text
-qwen2.5-3b-instruct-q4_k_m.gguf
+qwen2.5-7b-instruct-q4_k_m.gguf
 ```
 
 Para usar otra ubicación:
@@ -46,7 +46,7 @@ En PowerShell:
 $env:LLAMA_CPP__MODEL_PATH="C:\ruta\al\modelo.gguf"
 ```
 
-También puedes copiar `.env.example` a `.env` y editar allí los valores. El GGUF no se sube a Git.
+También puedes copiar `.env.example` a `.env` y editar allí los valores. Qwen 2.5 7B Instruct sirve como generador y crítico. En CPU se configura con 8192 tokens de contexto, 4 hilos, un máximo de 512 tokens de salida por llamada y al menos ~6 GB de RAM disponible. Consulta la [descarga del GGUF](../REMOTE_BENCHMARK_GUIDE.md#2-descargar-el-gguf) en la guía remota.
 
 ## 3. Diagnóstico
 
@@ -57,10 +57,11 @@ evidencialocal doctor
 Se comprueban:
 
 1. versión de Python;
-2. existencia del modelo GGUF;
-3. acceso a ChromaDB y número de chunks;
-4. apertura de SQLite;
-5. carga del modelo de embeddings y su dimensión.
+2. ruta del GGUF y RAM disponible;
+3. instalación de Docling;
+4. acceso a ChromaDB y número de chunks;
+5. apertura de SQLite;
+6. carga del modelo de embeddings y su dimensión.
 
 Con detalle de configuración:
 
@@ -70,7 +71,7 @@ evidencialocal doctor --verbose
 
 ## 4. Preparar e indexar el corpus
 
-Solo se procesan PDFs con texto extraíble. No hay generación de PDFs de demostración ni OCR integrado.
+Docling procesa PDFs con texto extraíble y convierte el orden de lectura, listas y tablas a Markdown. La indexación usa el OCR desactivado. La primera conversión puede descargar pesos de maquetación y tablas.
 
 ```bash
 mkdir -p data/raw
@@ -89,7 +90,7 @@ La indexación incremental:
 - ordena los PDF para que el proceso sea determinista;
 - calcula SHA-256 de los bytes de cada archivo;
 - omite documentos listos con el mismo hash;
-- extrae texto por páginas;
+- extrae Markdown y conserva los números de página físicos para las citas;
 - crea chunks con solape;
 - genera embeddings por lote;
 - guarda vectores en Chroma y metadatos en SQLite;
@@ -103,7 +104,7 @@ evidencialocal list-docs --status ready
 evidencialocal list-docs --status failed
 ```
 
-Reindexación completa:
+Para sustituir los chunks creados antes de Docling, ejecuta una reindexación completa.
 
 ```bash
 evidencialocal index --input data/raw --force-reindex
@@ -194,7 +195,7 @@ embedding:
   batch_size: 16
 
 llama_cpp:
-  n_threads: 8
+  n_threads: 4
   n_ctx: 8192
   max_tokens: 512
 
@@ -224,7 +225,7 @@ Ejemplos de entorno:
 ```bash
 export EMBEDDING__DEVICE=cpu
 export EMBEDDING__BATCH_SIZE=16
-export LLAMA_CPP__N_THREADS=8
+export LLAMA_CPP__N_THREADS=4
 export RETRIEVAL__TOP_K=5
 export CORRECTIVE__MAX_RETRIES=2
 ```
@@ -233,11 +234,13 @@ Al cambiar embeddings, dimensión, tokenizer, tamaño o solape de chunks, utiliz
 
 ## 8. Evaluación
 
-Formato JSONL:
+Usa `python scripts/prepare_dataset.py` para regenerar las 160 preguntas en español. Para el benchmark, indexa los pasajes de origen en un índice dedicado. El flujo está en la [guía remota](../REMOTE_BENCHMARK_GUIDE.md).
+
+Formato JSONL para datasets propios.
 
 ```jsonl
-{"id":"q1","question":"¿Qué hizo Turing para la IA?","gold_answer":"Referencia opcional","gold_citations":[]}
-{"id":"q2","question":"¿Qué es la máquina de Turing?","gold_answer":null,"gold_citations":[]}
+{"id":"q1","question":"¿Qué hizo Turing para la IA?","gold_answer":"Referencia opcional","gold_citations":[],"task_family":"factual"}
+{"id":"q2","question":"¿Qué año ganó Turing el Nobel?","gold_answer":null,"gold_citations":[],"task_family":"no_answer"}
 ```
 
 Ejecutar:
@@ -248,6 +251,8 @@ evidencialocal evaluate \
   --modes baseline,corrective \
   --output experiments/results/mi_experimento
 ```
+
+El orden predeterminado ejecuta Baseline y Corrective para cada pregunta. SQLite confirma cada corrida por separado. Si se interrumpe, repite el comando con el mismo dataset, modos, configuración y directorio para continuar.
 
 Limitar muestras durante una prueba:
 
@@ -284,14 +289,14 @@ Métricas de anotación:
 - `citation_precision`: proporción de citas pertinentes entre las emitidas;
 - `citation_recall`: cobertura de las citas relevantes disponibles o marcadas como gold.
 
-El bootstrap pareado compara muestras con el mismo `sample_id` cuando ambos modos tienen valores para una métrica. No se inventan métricas si no hay anotaciones.
+Para cada métrica, el bootstrap pareado compara preguntas con el mismo `sample_id` y valores en ambos modos. Por defecto usa 1000 remuestreos e IC95% de Corrective − Baseline. El reporte muestra la abstención por separado para preguntas con y sin respuesta.
 
 ## 9. Resolución de problemas
 
 ### El GGUF no aparece como disponible
 
 ```bash
-ls -l qwen2.5-3b-instruct-q4_k_m.gguf
+ls -lh qwen2.5-7b-instruct-q4_k_m.gguf
 export LLAMA_CPP__MODEL_PATH=/ruta/correcta/modelo.gguf
 evidencialocal doctor
 ```
@@ -310,7 +315,7 @@ evidencialocal doctor
 
 ### Un PDF no produce chunks
 
-Comprueba que tenga texto seleccionable. Un escaneo de imágenes necesita OCR externo antes de indexarlo. Los PDF criptográficamente protegidos o dañados también pueden fallar en `pypdf`.
+Comprueba que tenga texto seleccionable. Aplica OCR a los escaneos antes de indexarlos. Docling también puede rechazar PDFs dañados, protegidos o convertidos parcialmente. Revisa el nombre del PDF y el error en el registro de indexación.
 
 ### La respuesta es una abstención
 

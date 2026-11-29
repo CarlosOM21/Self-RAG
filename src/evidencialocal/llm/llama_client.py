@@ -143,7 +143,7 @@ class LlamaClient:
     def generate(
         self, prompt: str, schema: dict, temperature: float | None = None, max_retries: int = 1
     ) -> tuple[dict, int, float]:
-        """Genera JSON y realiza un nuevo intento real si el contenido no es válido."""
+        """Genera JSON y contabiliza tokens de entrada y salida de todos los intentos."""
         start_time = time.perf_counter()
         params = self._get_generation_params(temperature)
         messages = self._parse_prompt_to_messages(prompt)
@@ -175,7 +175,11 @@ class LlamaClient:
                     seed=params["seed"],
                     response_format={"type": "json_object", "schema": schema},
                 )
-                total_tokens += response.get("usage", {}).get("completion_tokens") or 0
+                usage = response.get("usage") or {}
+                used = usage.get("total_tokens")
+                if used is None:
+                    used = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
+                total_tokens += used
                 raw_response = (
                     response.get("choices", [{}])[0].get("message", {}).get("content") or ""
                 )
@@ -201,7 +205,10 @@ class LlamaClient:
                     exc,
                 )
 
-        raise GenerationError(f"Falló generación tras {max_retries + 1} intentos: {last_error}")
+        raise GenerationError(
+            f"Falló generación tras {max_retries + 1} intentos: {last_error}",
+            tokens_used=total_tokens,
+        )
 
     @staticmethod
     def _parse_prompt_to_messages(prompt: str) -> list[dict[str, str]]:

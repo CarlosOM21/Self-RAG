@@ -110,7 +110,9 @@ def test_corrective_uses_retry_query_and_generates_final_answer(monkeypatch):
         "contribuciones de Alan Turing a la inteligencia artificial"
     ]
     assert len(response.retrievals) == 2
+    assert response.retrieval_retry_count == 1
     assert len(response.critiques) == 2
+    assert response.total_tokens == 40
     assert llm.generation_calls == 1
     assert response.answer.startswith("Turing propuso")
     assert not response.abstained
@@ -125,6 +127,8 @@ def test_corrective_generates_with_existing_context_when_no_new_chunks(monkeypat
 
     assert llm.generation_calls == 1
     assert len(response.retrievals) == 1
+    assert response.retrieval_retry_count == 1
+    assert len(response.context_chunks) == 1
     assert response.answer.startswith("Turing propuso")
     assert not response.abstained
 
@@ -155,10 +159,12 @@ def test_llama_retries_citation_only_payload():
             }
             if self.calls == 2:
                 payload["answer"] = "Turing formalizó una máquina de computación abstracta."
-            return {
-                "choices": [{"message": {"content": json.dumps(payload)}}],
-                "usage": {"completion_tokens": 10},
-            }
+            usage = (
+                {"prompt_tokens": 30, "completion_tokens": 10}
+                if self.calls == 1
+                else {"total_tokens": 60}
+            )
+            return {"choices": [{"message": {"content": json.dumps(payload)}}], "usage": usage}
 
     client = LlamaClient(Settings(_env_file=None))
     fake_llama = FakeLlama()
@@ -170,7 +176,7 @@ def test_llama_retries_citation_only_payload():
 
     assert fake_llama.calls == 2
     assert parsed["answer"].startswith("Turing formalizó")
-    assert tokens == 20
+    assert tokens == 100
 
 
 def test_corrective_retriever_overfetches_and_deduplicates():

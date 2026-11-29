@@ -32,7 +32,7 @@ class TestSettings:
         assert settings.embedding.dimension == 384
         assert settings.chroma.collection_name == "evidencialocal"
         assert settings.chroma.distance_metric == "cosine"
-        assert settings.llama_cpp.model_path == "qwen2.5-3b-instruct-q4_k_m.gguf"
+        assert settings.llama_cpp.model_path == "qwen2.5-7b-instruct-q4_k_m.gguf"
         assert settings.llama_cpp.n_ctx == 8192
         assert settings.llama_cpp.max_tokens == 512
         assert settings.llama_cpp.n_threads == 4

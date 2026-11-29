@@ -3,8 +3,10 @@
 import json
 import logging
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
+import psutil
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -29,6 +31,7 @@ logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
+MIN_AVAILABLE_RAM_BYTES = 6_000_000_000
 
 
 def _get_settings(config: Path | None = None) -> Settings:
@@ -45,7 +48,7 @@ def doctor(
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Salida detallada"),
 ):
-    """Verifica dependencias y modelos sin descargar nada."""
+    """Comprueba el GGUF, la RAM, el índice y el modelo de embeddings."""
     settings = _get_settings(config)
 
     console.print("[bold]EvidenciaLocal - Diagnóstico del sistema[/bold]\n")
@@ -62,44 +65,54 @@ def doctor(
     table = Table(title="Estado de componentes")
     table.add_column("Componente", style="cyan")
     table.add_column("Estado", style="green")
-    table.add_column("Detalles")
+    table.add_column("Detalles", overflow="fold")
 
     table.add_row("Python", "✓ OK", sys.version.split()[0])
     table.add_row(
         "llama.cpp",
         "✓ Disponible" if llama_available else "✗ No disponible",
-        f"Modelo: {settings.llama_cpp.model_path}",
+        str(llama_client.model_path),
     )
 
-    if not llama_available:
-        table.add_row(
-            "Acción requerida",
-            "⚠ Modelo no encontrado",
-            f"Verifique que el archivo {settings.llama_cpp.model_path} existe",
-        )
+    available_ram = psutil.virtual_memory().available
+    table.add_row(
+        "RAM disponible",
+        "✓ OK" if available_ram >= MIN_AVAILABLE_RAM_BYTES else "⚠ Memoria insuficiente",
+        f"{available_ram / 1e9:.1f} GB disponibles. Qwen 2.5 7B requiere al menos ~6 GB.",
+    )
+
+    docling_available = find_spec("docling") is not None
+    table.add_row(
+        "Docling",
+        "✓ Instalado" if docling_available else "✗ No disponible",
+        "Conversión PDF a Markdown",
+    )
+    healthy = llama_available and docling_available
 
     # 3. ChromaDB
     from ..vectorstore.chroma_store import get_chroma_store
 
-    chroma = get_chroma_store(settings)
     try:
+        chroma = get_chroma_store(settings)
         count = chroma.get_chunk_count()
         table.add_row(
             "ChromaDB", "✓ OK", f"{count} chunks indexados en {settings.chroma.persist_directory}"
         )
     except Exception as e:
         table.add_row("ChromaDB", "✗ Error", str(e))
+        healthy = False
 
     # 4. SQLite
     from ..metadata.sqlite_store import get_sqlite_store
 
-    sqlite = get_sqlite_store(settings)
     try:
+        sqlite = get_sqlite_store(settings)
         # Test query
         sqlite.conn.execute("SELECT 1").fetchone()
         table.add_row("SQLite", "✓ OK", f"BD en {settings.sqlite.database_path}")
     except Exception as e:
         table.add_row("SQLite", "✗ Error", str(e))
+        healthy = False
 
     # 5. Embeddings
     from ..embeddings.embedder import get_embedder
@@ -110,6 +123,7 @@ def doctor(
         table.add_row("Embeddings", "✓ OK", f"{embedder.model_name} (dim={embedder.dimension})")
     except Exception as e:
         table.add_row("Embeddings", "✗ Error", str(e))
+        healthy = False
 
     console.print(table)
 
@@ -117,12 +131,11 @@ def doctor(
         console.print("\n[bold]Configuración completa:[/bold]")
         console.print(json.dumps(settings.model_dump(mode="json"), indent=2, default=str))
 
-    if not llama_available:
-        console.print("\n[bold yellow]⚠ Modelo llama.cpp no disponible.[/bold yellow]")
-        console.print(f"  Verifique que el archivo {settings.llama_cpp.model_path} existe")
+    if not healthy:
         raise typer.Exit(code=1)
 
-    console.print("\n[green]✓ Todo listo para usar EvidenciaLocal[/green]")
+    if available_ram >= MIN_AVAILABLE_RAM_BYTES:
+        console.print("\n[green]✓ Todo listo para usar EvidenciaLocal[/green]")
 
 
 @app.command()
@@ -231,13 +244,22 @@ def evaluate(
     from .evaluate import run_evaluation
 
     settings = _get_settings(config)
-    mode_list = [Mode(m.strip()) for m in modes.split(",")]
+    try:
+        mode_list = [Mode(m.strip()) for m in modes.split(",")]
+    except ValueError as exc:
+        raise typer.BadParameter(
+            "Usa baseline, corrective o baseline,corrective", param_hint="--modes"
+        ) from exc
 
     console.print(f"[bold]Evaluando modos: {', '.join(m.value for m in mode_list)}[/bold]")
     console.print(f"Dataset: {dataset}")
     console.print(f"Salida: {output}")
 
-    run_evaluation(dataset, mode_list, output, settings, limit)
+    try:
+        run_evaluation(dataset, mode_list, output, settings, limit)
+    except EvidenciaLocalError as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
     console.print("[green]✓ Evaluación completada[/green]")
 
 
@@ -252,7 +274,11 @@ def export_annotations(
     from .evaluate import export_annotations_template
 
     console.print("[bold]Exportando plantilla de anotación...[/bold]")
-    export_annotations_template(results_dir, output)
+    try:
+        export_annotations_template(results_dir, output)
+    except (EvidenciaLocalError, OSError) as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
     console.print(f"[green]✓ Plantilla exportada a {output}[/green]")
 
 
@@ -261,13 +287,23 @@ def report(
     results_dir: Path = typer.Option(
         ..., "--results", "-r", help="Directorio con resultados de evaluación"
     ),
-    output: Path = typer.Option(..., "--output", "-o", help="Archivo Markdown de salida"),
+    output: Path | None = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Archivo Markdown de salida (por defecto, report.md en --results)",
+    ),
 ):
     """Genera reporte Markdown comparativo."""
     from .evaluate import generate_report
 
     console.print("[bold]Generando reporte...[/bold]")
-    generate_report(results_dir, output)
+    output = output or results_dir / "report.md"
+    try:
+        generate_report(results_dir, output)
+    except (EvidenciaLocalError, OSError) as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
     console.print(f"[green]✓ Reporte generado en {output}[/green]")
 
 
@@ -282,7 +318,11 @@ def import_annotations(
     from .evaluate import import_annotations
 
     console.print("[bold]Importando anotaciones...[/bold]")
-    import_annotations(results_dir, annotations)
+    try:
+        import_annotations(results_dir, annotations)
+    except (EvidenciaLocalError, OSError) as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
     console.print("[green]✓ Anotaciones importadas[/green]")
 
 

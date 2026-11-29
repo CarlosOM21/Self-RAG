@@ -3,7 +3,7 @@
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, field_validator
@@ -22,6 +22,9 @@ class Mode(StrEnum):
 
     BASELINE = "baseline"
     CORRECTIVE = "corrective"
+
+
+TaskFamily = Literal["factual", "conceptual", "procedural", "comparative", "no_answer"]
 
 
 class Document(BaseModel):
@@ -140,6 +143,8 @@ class AskResponse(BaseModel):
     abstained: bool
     abstention_reason: str | None = None
     retrievals: list[list[RetrievalResult]]  # lista por cada ronda de recuperación
+    retrieval_retry_count: int = 0
+    context_chunks: list[RetrievalResult] = Field(default_factory=list)
     critiques: list[CritiqueResult] = Field(default_factory=list)  # solo modo correctivo
     total_latency_ms: float
     total_tokens: int | None = None
@@ -179,7 +184,17 @@ class EvaluationSample(BaseModel):
     question: str
     gold_answer: str | None = None
     gold_citations: list[UUID] = Field(default_factory=list)
+    task_family: TaskFamily | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvaluationContext(BaseModel):
+    """Evidencia presentada al generador, con la información para anotación ciega."""
+
+    chunk_id: UUID
+    document_filename: str
+    page_number: int | None
+    text: str
 
 
 class EvaluationResult(BaseModel):
@@ -195,6 +210,11 @@ class EvaluationResult(BaseModel):
     tokens_used: int | None = None
     retrieval_count: int
     critique_count: int = 0
+    retry_count: int | None = None
+    gold_answer: str | None = None
+    gold_citations: list[UUID] = Field(default_factory=list)
+    task_family: TaskFamily | None = None
+    context_chunks: list[EvaluationContext] = Field(default_factory=list)
     # Métricas (se llenan tras anotación humana)
     correctness: float | None = None  # 0-1
     faithfulness: float | None = None  # 0-1

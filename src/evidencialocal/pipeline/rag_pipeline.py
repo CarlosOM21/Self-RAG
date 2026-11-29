@@ -91,6 +91,7 @@ class RAGPipeline:
             abstained=abstained,
             abstention_reason=reason,
             retrievals=[retrievals],
+            context_chunks=context_retrievals,
             critiques=[],
             total_latency_ms=(time.perf_counter() - start_time) * 1000,
             total_tokens=tokens,
@@ -113,6 +114,7 @@ class RAGPipeline:
         all_critiques: list[CritiqueResult] = []
         previous_queries = [original_question]
         total_tokens = 0
+        retry_count = 0
 
         for attempt in range(self.corrective_settings.max_retries + 1):
             if attempt == 0:
@@ -120,6 +122,7 @@ class RAGPipeline:
                     original_question, request.top_k
                 )
             else:
+                retry_count += 1
                 new_retrievals = self.retriever.retrieve_for_corrective(
                     original_question, previous_queries, all_retrievals, request.top_k
                 )
@@ -155,7 +158,7 @@ class RAGPipeline:
                     "missing_aspects": [],
                     "retry_query": None,
                 }
-                critique_tokens = 0
+                critique_tokens = exc.tokens_used
                 critique_latency = 0.0
                 critique_hash = ""
 
@@ -201,6 +204,8 @@ class RAGPipeline:
             abstained=abstained,
             abstention_reason=reason,
             retrievals=all_retrievals,
+            retrieval_retry_count=retry_count,
+            context_chunks=context_retrievals,
             critiques=all_critiques,
             total_latency_ms=(time.perf_counter() - start_time) * 1000,
             total_tokens=total_tokens,

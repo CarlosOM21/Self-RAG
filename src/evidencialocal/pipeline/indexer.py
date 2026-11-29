@@ -122,10 +122,7 @@ class Indexer:
         return manifest
 
     def _migrate_legacy_hash(
-        self,
-        manifest: IndexManifest,
-        pdf_path: Path,
-        content_hash: str,
+        self, manifest: IndexManifest, pdf_path: Path, content_hash: str
     ) -> Document | None:
         """Reconoce índices antiguos cuyo hash se calculaba sobre el texto extraído."""
         legacy_doc = next(

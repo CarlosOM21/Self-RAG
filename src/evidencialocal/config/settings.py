@@ -42,7 +42,7 @@ class SQLiteSettings(BaseSettings):
 class LlamaCppSettings(BaseSettings):
     """Configuración de inferencia local con llama.cpp."""
 
-    model_path: str = "qwen2.5-3b-instruct-q4_k_m.gguf"
+    model_path: str = "qwen2.5-7b-instruct-q4_k_m.gguf"
     n_ctx: int = Field(default=8192, gt=0)
     n_threads: int = Field(default=4, gt=0)
     n_batch: int = Field(default=512, gt=0)

@@ -42,7 +42,7 @@ models/
 *.gguf
 *.bin
 *.safetensors
-
+*.part
 # Environment
 .env
 .env.local
@@ -59,3 +59,5 @@ docs/implementation_status.md
 docs/research_protocol.md
 # Documentación local detallada del proyecto
 projectflux.md
+REMOTE_BENCHMARK_GUIDE.md
+Explain.md

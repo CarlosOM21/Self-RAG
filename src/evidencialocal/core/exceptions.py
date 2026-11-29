@@ -34,7 +34,9 @@ class RetrievalError(EvidenciaLocalError):
 class GenerationError(EvidenciaLocalError):
     """Error durante la generación de respuesta."""
 
-    pass
+    def __init__(self, message: str, tokens_used: int = 0):
+        super().__init__(message)
+        self.tokens_used = tokens_used
 
 
 class EvaluationError(EvidenciaLocalError):

@@ -6,10 +6,12 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from threading import RLock
 from typing import Any
 from uuid import UUID, uuid4, uuid5
 
 from ..config.settings import get_settings
+from ..core.exceptions import EvaluationError
 from ..core.models import (
     ChunkMetadata,
     Document,
@@ -23,7 +25,8 @@ from ..core.models import (
 logger = logging.getLogger(__name__)
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+EVALUATION_CONTEXT_FIELDS = {"gold_answer", "gold_citations", "task_family", "context_chunks"}
 
 DDL = """
 PRAGMA journal_mode=WAL;
@@ -123,6 +126,16 @@ CREATE TABLE IF NOT EXISTS experiment_manifest (
     total_samples INTEGER NOT NULL,
     completed_samples INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TRIGGER IF NOT EXISTS track_evaluation_progress
+AFTER INSERT ON evaluation_results
+BEGIN
+    UPDATE experiment_manifest
+    SET completed_samples = (
+        SELECT COUNT(*) FROM evaluation_results WHERE experiment_id = NEW.experiment_id
+    )
+    WHERE id = NEW.experiment_id;
+END;
 """
 
 
@@ -133,6 +146,7 @@ class SQLiteStore:
         self.settings = settings or get_settings()
         self.db_path = Path(self.settings.sqlite.database_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_lock = RLock()
         self._conn: sqlite3.Connection | None = None
         self._init_db()
 
@@ -153,26 +167,34 @@ class SQLiteStore:
 
     def _init_db(self) -> None:
         """Inicializa esquema y versionado."""
+        self.conn.executescript(DDL)
         with self._transaction() as cur:
-            cur.executescript(DDL)
-            # Verificar/establecer versión
             cur.execute("SELECT version FROM schema_version")
             row = cur.fetchone()
+            if row is None or row[0] == 1:
+                cur.execute("ALTER TABLE evaluation_results ADD COLUMN retry_count INTEGER")
+                cur.execute("ALTER TABLE evaluation_results ADD COLUMN evaluation_context TEXT")
             if row is None:
                 cur.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
+            elif row[0] == 1:
+                cur.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
             elif row[0] != SCHEMA_VERSION:
                 logger.warning(f"Versión de esquema BD ({row[0]}) != código ({SCHEMA_VERSION})")
 
     @contextmanager
     def _transaction(self):
         """Context manager para transacciones."""
-        cur = self.conn.cursor()
-        try:
-            yield cur
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
+        with self._write_lock:
+            cur = self.conn.cursor()
+            try:
+                cur.execute("BEGIN IMMEDIATE")
+                yield cur
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
+            finally:
+                cur.close()
 
     # ========== Documentos ==========
 
@@ -473,7 +495,7 @@ class SQLiteStore:
         return None
 
     def save_evaluation_result(self, result: EvaluationResult, experiment_id: UUID) -> None:
-        """Guarda resultado de evaluación."""
+        """Guarda cada resultado y su progreso una sola vez por pregunta y modo."""
         with self._transaction() as cur:
             cur.execute(
                 """
@@ -481,15 +503,10 @@ class SQLiteStore:
                                                predicted_answer, predicted_citations, abstained,
                                                latency_ms, tokens_used, retrieval_count, critique_count,
                                                correctness, faithfulness, citation_precision, citation_recall,
-                                               annotated, annotator_notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    correctness=excluded.correctness,
-                    faithfulness=excluded.faithfulness,
-                    citation_precision=excluded.citation_precision,
-                    citation_recall=excluded.citation_recall,
-                    annotated=excluded.annotated,
-                    annotator_notes=excluded.annotator_notes
+                                               annotated, annotator_notes, created_at,
+                                               retry_count, evaluation_context)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO NOTHING
                 """,
                 (
                     str(uuid5(experiment_id, f"{result.sample_id}:{result.mode.value}")),
@@ -511,13 +528,19 @@ class SQLiteStore:
                     1 if result.annotated else 0,
                     result.annotator_notes,
                     datetime.now().isoformat(),
+                    result.retry_count,
+                    result.model_dump_json(include=EVALUATION_CONTEXT_FIELDS),
                 ),
             )
 
     def get_evaluation_results(self, experiment_id: UUID) -> list[EvaluationResult]:
         """Obtiene todos los resultados de un experimento."""
         cur = self.conn.execute(
-            "SELECT * FROM evaluation_results WHERE experiment_id = ?", (str(experiment_id),)
+            """
+            SELECT * FROM evaluation_results WHERE experiment_id = ?
+            ORDER BY created_at, rowid
+            """,
+            (str(experiment_id),),
         )
         results = []
         for row in cur.fetchall():
@@ -535,55 +558,47 @@ class SQLiteStore:
                     tokens_used=row["tokens_used"],
                     retrieval_count=row["retrieval_count"],
                     critique_count=row["critique_count"],
+                    retry_count=row["retry_count"],
                     correctness=row["correctness"],
                     faithfulness=row["faithfulness"],
                     citation_precision=row["citation_precision"],
                     citation_recall=row["citation_recall"],
                     annotated=bool(row["annotated"]),
                     annotator_notes=row["annotator_notes"],
+                    **json.loads(row["evaluation_context"] or "{}"),
                 )
             )
         return results
 
     def update_evaluation_annotations(
-        self,
-        experiment_id: UUID,
-        sample_id: str,
-        mode: Mode,
-        correctness: float,
-        faithfulness: float,
-        citation_precision: float,
-        citation_recall: float,
-        annotator_notes: str | None = None,
+        self, annotations: list[tuple[UUID, EvaluationResult]]
     ) -> None:
-        """Actualiza anotaciones humanas en resultado de evaluación."""
+        """Actualiza las puntuaciones humanas en una sola transacción."""
         with self._transaction() as cur:
-            cur.execute(
+            cur.executemany(
                 """
                 UPDATE evaluation_results
                 SET correctness=?, faithfulness=?, citation_precision=?, citation_recall=?,
-                    annotated=1, annotator_notes=?
+                    annotated=?, annotator_notes=?
                 WHERE experiment_id=? AND sample_id=? AND mode=?
                 """,
-                (
-                    correctness,
-                    faithfulness,
-                    citation_precision,
-                    citation_recall,
-                    annotator_notes,
-                    str(experiment_id),
-                    sample_id,
-                    mode.value,
-                ),
+                [
+                    (
+                        result.correctness,
+                        result.faithfulness,
+                        result.citation_precision,
+                        result.citation_recall,
+                        int(result.annotated),
+                        result.annotator_notes,
+                        str(experiment_id),
+                        result.sample_id,
+                        result.mode.value,
+                    )
+                    for experiment_id, result in annotations
+                ],
             )
-
-    def increment_completed_samples(self, experiment_id: UUID) -> None:
-        """Incrementa contador de muestras completadas."""
-        with self._transaction() as cur:
-            cur.execute(
-                "UPDATE experiment_manifest SET completed_samples = completed_samples + 1 WHERE id = ?",
-                (str(experiment_id),),
-            )
+            if cur.rowcount != len(annotations):
+                raise EvaluationError("Faltan resultados en SQLite para las anotaciones importadas")
 
     def close(self) -> None:
         """Cierra conexión."""

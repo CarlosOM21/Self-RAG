@@ -32,12 +32,12 @@ La pregunta original se conserva siempre para la crítica y la respuesta. La ref
 
 | Componente | Implementación |
 |---|---|
-| Extracción | `pypdf`, página por página |
+| Extracción | Docling, Markdown por página con orden de lectura y tablas |
 | Segmentación | Ventanas de 512 tokens con 50 de solape; tokenizer E5 |
 | Embeddings | `intfloat/multilingual-e5-small`, 384 dimensiones, prefijos `query:`/`passage:`, normalización L2 |
 | Base vectorial | ChromaDB persistente, distancia coseno |
 | Metadatos y trazas | SQLite con WAL y claves foráneas |
-| LLM | `llama-cpp-python`, GGUF local; por defecto `qwen2.5-3b-instruct-q4_k_m.gguf` |
+| LLM | `llama-cpp-python` con Qwen 2.5 7B Instruct para generación y crítica |
 | Interfaces | CLI con Typer y UI con Streamlit |
 | Evaluación | JSONL, anotación humana ciega y reporte Markdown con bootstrap pareado |
 
@@ -45,10 +45,11 @@ La pregunta original se conserva siempre para la crítica y la respuesta. La ref
 
 - Python 3.11 o superior.
 - Un modelo GGUF compatible con `llama-cpp-python`.
-- Los modelos de Hugging Face requieren conexión la primera vez que se descargan; después pueden reutilizar la caché local.
-- PDFs con texto extraíble. No se incluye OCR.
+- Al menos ~6 GB de RAM disponible para el GGUF predeterminado en CPU. El resto del pipeline también utiliza memoria.
+- Conexión para las primeras descargas de pesos de Docling y embeddings. Después se puede reutilizar la caché local.
+- PDFs con texto extraíble. La indexación tiene el OCR desactivado.
 
-El repositorio de trabajo utiliza por defecto el archivo `qwen2.5-3b-instruct-q4_k_m.gguf` situado en la raíz. Los archivos `*.gguf` están excluidos de Git.
+El modelo predeterminado es `qwen2.5-7b-instruct-q4_k_m.gguf` y se busca en la raíz del repositorio. Los parámetros de CPU son 8192 tokens de contexto, 4 hilos y hasta 512 tokens de salida por llamada. Las instrucciones de descarga están en la [guía de ejecución remota](REMOTE_BENCHMARK_GUIDE.md).
 
 ## Instalación
 
@@ -72,7 +73,7 @@ Comprobación del sistema:
 evidencialocal doctor
 ```
 
-`doctor` verifica el GGUF, ChromaDB, SQLite y la carga del modelo de embeddings. No genera documentos ni descarga otro LLM.
+`doctor` comprueba el GGUF, la RAM disponible, la instalación de Docling, ChromaDB, SQLite y la carga del modelo de embeddings.
 
 ## Uso
 
@@ -114,7 +115,7 @@ Opciones útiles:
 evidencialocal ask "¿Qué es RAG?" --mode corrective --top-k 5 --show-context
 ```
 
-La salida incluye la respuesta, las fuentes citadas, latencia, tokens de salida, número de recuperaciones y críticas. `--show-context` añade los chunks recuperados.
+La salida incluye la respuesta, las fuentes citadas, latencia, tokens de entrada y salida, número de recuperaciones y críticas. `--show-context` añade los chunks recuperados.
 
 ### 3. Consultar desde Streamlit
 
@@ -169,11 +170,11 @@ Parámetros principales:
 | `CORRECTIVE__MAX_RETRIES` | 2 | Recuperaciones adicionales |
 | `CORRECTIVE__MAX_CONTEXT_CHUNKS` | 8 | Límite de evidencia enviada al LLM |
 
-Si cambias el modelo de embeddings, su dimensión, el tokenizer o el chunking, reconstruye el índice con `--force-reindex`.
+Reconstruye el índice con `--force-reindex` si lo creaste antes de la migración a Docling o si cambias el modelo de embeddings, su dimensión, el tokenizer o el chunking.
 
 ## Evaluación comparativa
 
-Crea un JSONL propio, sin generadores demo:
+El repositorio incluye `datasets/evaluacion_160.jsonl` con 40 preguntas por familia (factuales, conceptuales, comparativas y sin respuesta). Para regenerarlo y obtener el PDF de los pasajes originales, sigue la [guía de ejecución remota](REMOTE_BENCHMARK_GUIDE.md). También puedes usar un JSONL propio.
 
 ```jsonl
 {"id":"q1","question":"¿Qué hizo Turing para la IA?","gold_answer":"Respuesta de referencia opcional","gold_citations":[]}
@@ -207,7 +208,7 @@ evidencialocal report \
   --output experiments/results/experimento_01/report.md
 ```
 
-El CSV público contiene `annotation_id`, pero no el modo. `annotations_mapping.json` permite reimportar cada fila sin ambigüedad y debe conservarse junto a los resultados. El reporte solo calcula métricas humanas cuando existen anotaciones; no sustituye la calidad factual por similitud de embeddings.
+Comparte únicamente el CSV ciego con el evaluador. Conserva `annotations_mapping.json` y `results_raw.json` en el directorio privado del experimento. El reporte combina métricas de ejecución y puntuaciones humanas con 1000 remuestreos pareados e IC95% por defecto.
 
 ## Estructura
 
@@ -252,6 +253,7 @@ Los tests usan dobles para los modelos pesados e incluyen regresiones del bucle 
 
 - `docs/architecture.md`: arquitectura resumida.
 - `docs/usage.md`: guía operativa y resolución de problemas.
+- `REMOTE_BENCHMARK_GUIDE.md`: ejecución remota de las 320 corridas y flujo de anotación.
 
 ## Licencia
 

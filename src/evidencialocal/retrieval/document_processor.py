@@ -3,15 +3,18 @@
 import hashlib
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
-import pypdf
 from transformers import AutoTokenizer
 
 from ..config.settings import get_settings
 from ..core.exceptions import IndexingError
 from ..core.models import Chunk, ChunkMetadata, Document, IndexStatus
 from ..embeddings.embedder import get_embedder
+
+if TYPE_CHECKING:
+    from docling.document_converter import DocumentConverter
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +27,7 @@ class DocumentProcessor:
         self.indexing_settings = self.settings.indexing
         self.embedding_settings = self.settings.embedding
         self._tokenizer: AutoTokenizer | None = None
+        self._pdf_converter: DocumentConverter | None = None
         self._embedder = get_embedder(settings)
 
     @property
@@ -40,21 +44,39 @@ class DocumentProcessor:
         return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
     def extract_pdf_pages(self, pdf_path: Path) -> list[tuple[int, str]]:
-        """Extrae texto de cada página del PDF. Returns: [(page_num, text), ...]"""
-        pages = []
+        """Convierte un PDF a Markdown por página, con numeración física desde 1."""
         try:
-            with open(pdf_path, "rb") as f:
-                reader = pypdf.PdfReader(f)
-                for i, page in enumerate(reader.pages):
-                    text = page.extract_text() or ""
-                    # Limpiar texto
-                    text = " ".join(text.split())
-                    if text.strip():
-                        pages.append((i + 1, text))  # 1-based page numbers
-            logger.info(f"Extraídas {len(pages)} páginas de {pdf_path.name}")
-        except Exception as e:
-            logger.error(f"Error extrayendo PDF {pdf_path}: {e}")
-            raise IndexingError(f"Error extrayendo PDF: {e}") from e
+            from docling.datamodel.base_models import ConversionStatus, InputFormat
+            from docling.datamodel.pipeline_options import PdfPipelineOptions
+            from docling.document_converter import DocumentConverter, PdfFormatOption
+
+            if self._pdf_converter is None:
+                self._pdf_converter = DocumentConverter(
+                    allowed_formats=[InputFormat.PDF],
+                    format_options={
+                        InputFormat.PDF: PdfFormatOption(
+                            pipeline_options=PdfPipelineOptions(
+                                do_ocr=False, do_table_structure=True
+                            )
+                        )
+                    },
+                )
+            result = self._pdf_converter.convert(pdf_path)
+            if result.status != ConversionStatus.SUCCESS:
+                errors = "; ".join(error.error_message for error in result.errors)
+                raise IndexingError(f"Conversión {result.status.value} de {pdf_path}: {errors}")
+
+            document = result.document
+            pages = []
+            for page_no in sorted(document.pages):
+                markdown = document.export_to_markdown(page_no=page_no, image_placeholder="")
+                if markdown.strip():
+                    pages.append((page_no, markdown))
+        except IndexingError:
+            raise
+        except Exception as exc:
+            raise IndexingError(f"Error convirtiendo PDF {pdf_path} con Docling: {exc}") from exc
+        logger.info("Extraídas %d páginas de %s con Docling", len(pages), pdf_path.name)
         return pages
 
     def chunk_text_by_tokens(
@@ -72,36 +94,19 @@ class DocumentProcessor:
             raise IndexingError("Se requiere chunk_size > 0 y 0 <= chunk_overlap < chunk_size")
         min_chunk_size = self.indexing_settings.min_chunk_size
 
-        # Tokenizar todo el texto
-        tokens = self.tokenizer.encode(text, add_special_tokens=False)
-        if not tokens:
-            return []
-
+        # Los offsets permiten conservar los saltos de línea y las tablas Markdown.
+        offsets = self.tokenizer(
+            text, add_special_tokens=False, return_offsets_mapping=True, verbose=False
+        )["offset_mapping"]
         chunks = []
-        start_token = 0
-
-        # Mapear tokens a posiciones de caracteres (aproximado)
-        # Usamos decode para obtener el texto de cada ventana de tokens
-        while start_token < len(tokens):
-            end_token = min(start_token + chunk_size, len(tokens))
-            chunk_tokens = tokens[start_token:end_token]
-            chunk_text = self.tokenizer.decode(chunk_tokens, clean_up_tokenization_spaces=True)
-
-            # Calcular posiciones aproximadas de caracteres
-            # Decodificar tokens previos para saber dónde empieza
-            prev_text = self.tokenizer.decode(
-                tokens[:start_token], clean_up_tokenization_spaces=True
-            )
-            char_start = len(prev_text)
-            char_end = char_start + len(chunk_text)
-
-            if len(chunk_tokens) >= min_chunk_size or end_token == len(tokens):
-                chunks.append((chunk_text.strip(), char_start, char_end))
-
-            if end_token >= len(tokens):
+        for start_token in range(0, len(offsets), chunk_size - chunk_overlap):
+            end_token = min(start_token + chunk_size, len(offsets))
+            char_start = offsets[start_token][0]
+            char_end = offsets[end_token - 1][1]
+            if end_token - start_token >= min_chunk_size or end_token == len(offsets):
+                chunks.append((text[char_start:char_end], char_start, char_end))
+            if end_token == len(offsets):
                 break
-
-            start_token += chunk_size - chunk_overlap
 
         return chunks
 

@@ -4,12 +4,11 @@ from pathlib import Path
 
 import streamlit as st
 
-from ..config.settings import Settings, get_settings
-from ..core.exceptions import EvidenciaLocalError
-from ..core.models import AskRequest, AskResponse, Mode
-from ..llm.llama_client import get_llama_client
-from ..pipeline.indexer import get_indexer
-from ..pipeline.rag_pipeline import get_rag_pipeline
+from evidencialocal.config.settings import Settings, get_settings
+from evidencialocal.core.exceptions import EvidenciaLocalError
+from evidencialocal.core.models import AskRequest, AskResponse, Mode
+from evidencialocal.llm.llama_client import get_llama_client
+from evidencialocal.metadata.sqlite_store import SQLiteStore, get_sqlite_store
 
 st.set_page_config(
     page_title="EvidenciaLocal - RAG Educativo Local",
@@ -25,20 +24,27 @@ def get_cached_settings() -> Settings:
 
 
 @st.cache_resource
+def get_cached_sqlite(_settings: Settings) -> SQLiteStore:
+    return get_sqlite_store(_settings)
+
+
+@st.cache_resource
 def get_cached_indexer(_settings: Settings):
+    from evidencialocal.pipeline.indexer import get_indexer
+
     return get_indexer(_settings)
 
 
 @st.cache_resource
 def get_cached_pipeline(_settings: Settings):
+    from evidencialocal.pipeline.rag_pipeline import get_rag_pipeline
+
     return get_rag_pipeline(_settings)
 
 
 def main() -> None:
     """Punto de entrada de la aplicación."""
     settings = get_cached_settings()
-    indexer = get_cached_indexer(settings)
-    pipeline = get_cached_pipeline(settings)
 
     with st.sidebar:
         st.title("📚 EvidenciaLocal")
@@ -53,23 +59,23 @@ def main() -> None:
         st.caption(f"Embeddings: {settings.embedding.model_name}")
 
     if page == "Inicio":
-        render_home(indexer, settings)
+        render_home(settings)
     elif page == "Documentos":
-        render_documents(indexer)
+        render_documents(settings)
     elif page == "Consultar":
-        render_ask(pipeline, settings)
+        render_ask(settings)
     else:
         render_settings(settings)
 
 
-def render_home(indexer, settings: Settings) -> None:
+def render_home(settings: Settings) -> None:
     """Muestra el estado y el flujo esencial de uso."""
     st.header("Estado del sistema")
     col1, col2, col3 = st.columns(3)
     try:
-        manifest = indexer.load_manifest()
-        col1.metric("Documentos", manifest.total_documents)
-        col1.metric("Chunks", manifest.total_chunks)
+        manifest = get_cached_sqlite(settings).load_manifest()
+        col1.metric("Documentos", manifest.total_documents if manifest else 0)
+        col1.metric("Chunks", manifest.total_chunks if manifest else 0)
     except Exception:
         col1.metric("Índice", "No disponible")
 
@@ -96,7 +102,7 @@ def render_home(indexer, settings: Settings) -> None:
         )
 
 
-def render_documents(indexer) -> None:
+def render_documents(settings: Settings) -> None:
     """Gestiona el corpus real del usuario; no genera documentos artificiales."""
     st.header("Gestión de documentos")
     upload_tab, list_tab, delete_tab = st.tabs(["Subir e indexar", "Listado", "Eliminar"])
@@ -122,7 +128,7 @@ def render_documents(indexer) -> None:
             if saved_paths:
                 with st.spinner("Extrayendo texto y generando embeddings..."):
                     try:
-                        manifest = indexer.index_directory(raw_dir)
+                        manifest = get_cached_indexer(settings).index_directory(raw_dir)
                         st.success(
                             f"Índice actualizado: {manifest.total_documents} documentos, "
                             f"{manifest.total_chunks} chunks"
@@ -137,7 +143,7 @@ def render_documents(indexer) -> None:
         if col1.button("Indexar directorio"):
             with st.spinner("Indexando..."):
                 try:
-                    manifest = indexer.index_directory(Path(input_dir))
+                    manifest = get_cached_indexer(settings).index_directory(Path(input_dir))
                     st.success(
                         f"{manifest.total_documents} documentos y "
                         f"{manifest.total_chunks} chunks en el índice"
@@ -148,7 +154,7 @@ def render_documents(indexer) -> None:
         if col2.button("Reindexar todo", disabled=not confirm_reindex):
             with st.spinner("Reconstruyendo el índice..."):
                 try:
-                    manifest = indexer.reindex_all(Path(input_dir))
+                    manifest = get_cached_indexer(settings).reindex_all(Path(input_dir))
                     st.success(f"Reindexación completa: {manifest.total_documents} documentos")
                     st.rerun()
                 except Exception as exc:
@@ -156,24 +162,26 @@ def render_documents(indexer) -> None:
 
     with list_tab:
         try:
-            manifest = indexer.load_manifest()
-            if not manifest.documents:
+            sqlite = get_cached_sqlite(settings)
+            manifest = sqlite.load_manifest()
+            if not manifest or not manifest.documents:
                 st.info("No hay documentos indexados. Sube tus PDF para comenzar.")
-            for doc in manifest.documents.values():
-                with st.expander(f"{doc.filename} · {doc.status.value}"):
-                    chunks = indexer.sqlite.get_chunks_by_document(doc.id)
-                    st.write(f"**Páginas con texto:** {doc.page_count}")
-                    st.write(f"**Chunks:** {len(chunks)}")
-                    st.write(f"**ID del documento:** `{doc.id}`")
-                    if doc.error_message:
-                        st.error(doc.error_message)
+            else:
+                for doc in manifest.documents.values():
+                    with st.expander(f"{doc.filename} · {doc.status.value}"):
+                        chunks = sqlite.get_chunks_by_document(doc.id)
+                        st.write(f"**Páginas con texto:** {doc.page_count}")
+                        st.write(f"**Chunks:** {len(chunks)}")
+                        st.write(f"**ID del documento:** `{doc.id}`")
+                        if doc.error_message:
+                            st.error(doc.error_message)
         except Exception as exc:
             st.error(f"Error cargando índice: {exc}")
 
     with delete_tab:
         try:
-            manifest = indexer.load_manifest()
-            if not manifest.documents:
+            manifest = get_cached_sqlite(settings).load_manifest()
+            if not manifest or not manifest.documents:
                 st.info("No hay documentos para eliminar.")
             else:
                 options = {
@@ -182,7 +190,7 @@ def render_documents(indexer) -> None:
                 }
                 selected = st.selectbox("Documento", options=list(options))
                 if st.button("Eliminar del índice"):
-                    if indexer.delete_document(str(options[selected])):
+                    if get_cached_indexer(settings).delete_document(str(options[selected])):
                         st.success("Documento eliminado del índice")
                         st.rerun()
                     st.error("No se pudo eliminar el documento")
@@ -190,7 +198,7 @@ def render_documents(indexer) -> None:
             st.error(f"Error: {exc}")
 
 
-def render_ask(pipeline, settings: Settings) -> None:
+def render_ask(settings: Settings) -> None:
     """Ejecuta consultas y presenta respuesta, fuentes y decisiones del crítico."""
     st.header("Consultar al sistema")
     col1, col2, col3 = st.columns([2, 1, 1])
@@ -208,7 +216,7 @@ def render_ask(pipeline, settings: Settings) -> None:
         with st.spinner("Buscando evidencia y generando la respuesta..."):
             try:
                 request = AskRequest(question=question, mode=mode, top_k=int(top_k))
-                st.session_state["last_response"] = pipeline.ask(request)
+                st.session_state["last_response"] = get_cached_pipeline(settings).ask(request)
             except EvidenciaLocalError as exc:
                 st.error(f"Error: {exc}")
             except Exception as exc:
