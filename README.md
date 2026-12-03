@@ -1,260 +1,58 @@
 # EvidenciaLocal
 
-**RAG local con dos modos comparables: Baseline y Correctivo.**
+Creé EvidenciaLocal para consultar documentos desde mi propio equipo y poder revisar de dónde sale cada respuesta. El sistema busca pasajes en un corpus local, le pasa la evidencia a un modelo de lenguaje y devuelve una respuesta con citas. Puedo usarlo desde el navegador con Streamlit o desde la terminal.
 
-EvidenciaLocal responde preguntas usando únicamente un corpus de PDF indexado en el equipo. No necesita APIs de pago ni servicios de inferencia remotos: los embeddings se calculan con Sentence Transformers y la generación se ejecuta directamente con `llama-cpp-python` y un modelo GGUF.
+## Qué puedo hacer
 
-## Modos de consulta
+- Indexar una carpeta de PDFs. Docling extrae el texto y las tablas, y el índice conserva la página de cada fragmento.
+- Consultar esos documentos desde Streamlit. La interfaz muestra la pregunta, la respuesta y los pasajes citados en la misma vista.
+- Comparar dos modos sobre la misma pregunta. **Baseline** hace una búsqueda. **Corrective** comprueba si los pasajes bastan, puede buscar evidencia adicional y conserva una respuesta inicial cuando había una respuesta utilizable antes de volver a buscar.
+- Revisar por qué el sistema se abstuvo y consultar detalles como los reintentos, el tiempo de respuesta y los tokens consumidos.
 
-### Baseline
+Una cita me permite inspeccionar el pasaje que usó el modelo. Si la respuesta depende de una cifra, una versión o un procedimiento, reviso también si el texto citado respalda ese dato concreto.
 
-```text
-Pregunta → embedding de consulta → una recuperación top-k → generación → respuesta
-```
+## Inicio rápido
 
-Realiza una única búsqueda vectorial. El modelo puede abstenerse si la evidencia no permite responder.
+Necesito Git, Python 3.11 o superior de 64 bits, mis propios PDFs y un peso GGUF. La configuración predeterminada busca **Qwen 2.5 7B Instruct Q4_K_M** en la raíz del repositorio. Para cargarlo en CPU, tomo como referencia unos **6 GB de RAM disponible**. La guía también explica cómo usar Qwen 2.5 3B en un equipo con menos memoria.
 
-### Correctivo
-
-```text
-Pregunta original
-  → recuperación inicial
-  → crítica de suficiencia del contexto
-      ├─ suficiente → generación final
-      └─ insuficiente → consulta reformulada → nueva recuperación sin duplicados
-                         → nueva crítica (máximo dos reintentos)
-  → una única generación final con la evidencia seleccionada
-```
-
-La pregunta original se conserva siempre para la crítica y la respuesta. La reformulación solo se utiliza para buscar más evidencia. Si no aparecen chunks nuevos o se agotan los reintentos, el sistema genera con la mejor evidencia acumulada en lugar de devolver una respuesta tentativa incompleta.
-
-## Componentes
-
-| Componente | Implementación |
-|---|---|
-| Extracción | Docling, Markdown por página con orden de lectura y tablas |
-| Segmentación | Ventanas de 512 tokens con 50 de solape; tokenizer E5 |
-| Embeddings | `intfloat/multilingual-e5-small`, 384 dimensiones, prefijos `query:`/`passage:`, normalización L2 |
-| Base vectorial | ChromaDB persistente, distancia coseno |
-| Metadatos y trazas | SQLite con WAL y claves foráneas |
-| LLM | `llama-cpp-python` con Qwen 2.5 7B Instruct para generación y crítica |
-| Interfaces | CLI con Typer y UI con Streamlit |
-| Evaluación | JSONL, anotación humana ciega y reporte Markdown con bootstrap pareado |
-
-## Requisitos
-
-- Python 3.11 o superior.
-- Un modelo GGUF compatible con `llama-cpp-python`.
-- Al menos ~6 GB de RAM disponible para el GGUF predeterminado en CPU. El resto del pipeline también utiliza memoria.
-- Conexión para las primeras descargas de pesos de Docling y embeddings. Después se puede reutilizar la caché local.
-- PDFs con texto extraíble. La indexación tiene el OCR desactivado.
-
-El modelo predeterminado es `qwen2.5-7b-instruct-q4_k_m.gguf` y se busca en la raíz del repositorio. Los parámetros de CPU son 8192 tokens de contexto, 4 hilos y hasta 512 tokens de salida por llamada. Las instrucciones de descarga están en la [guía de ejecución remota](REMOTE_BENCHMARK_GUIDE.md).
-
-## Instalación
+### Linux
 
 ```bash
+git clone https://github.com/CarlosOM21/Self-RAG.git
 cd Self-RAG
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip
-pip install -e ".[dev]"
+python -m pip install -e .
 ```
 
-Si el modelo está en otra ruta:
+### Windows con PowerShell
 
-```bash
-export LLAMA_CPP__MODEL_PATH=/ruta/absoluta/modelo.gguf
+```powershell
+git clone https://github.com/CarlosOM21/Self-RAG.git
+Set-Location Self-RAG
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e .
 ```
 
-Comprobación del sistema:
+Después de [descargar el GGUF](docs/usage.md#2-descargar-el-modelo) y colocar los PDFs en `data/raw`, ejecuto estos comandos desde la raíz del proyecto. Los mismos comandos funcionan en Bash y PowerShell con el entorno virtual activado.
 
-```bash
+```text
 evidencialocal doctor
-```
-
-`doctor` comprueba el GGUF, la RAM disponible, la instalación de Docling, ChromaDB, SQLite y la carga del modelo de embeddings.
-
-## Uso
-
-### 1. Añadir e indexar documentos reales
-
-Copia tus PDF a `data/raw` o indica otro directorio:
-
-```bash
 evidencialocal index --input data/raw
-evidencialocal list-docs
+python -m streamlit run src/evidencialocal/ui/streamlit_app.py --server.address 127.0.0.1
 ```
 
-La indexación incremental utiliza SHA-256 del archivo para omitir documentos ya procesados. Para reconstruir todo el índice:
-
-```bash
-evidencialocal index --input data/raw --force-reindex
-```
-
-Para borrar el índice sin volver a indexar:
-
-```bash
-evidencialocal delete-index
-# o, sin confirmación interactiva:
-evidencialocal delete-index --yes
-```
-
-### 2. Consultar desde la CLI
-
-La pregunta es un argumento posicional:
-
-```bash
-evidencialocal ask "¿Qué hizo Turing para la IA?" --mode baseline
-evidencialocal ask "¿Qué hizo Turing para la IA?" --mode corrective
-```
-
-Opciones útiles:
-
-```bash
-evidencialocal ask "¿Qué es RAG?" --mode corrective --top-k 5 --show-context
-```
-
-La salida incluye la respuesta, las fuentes citadas, latencia, tokens de entrada y salida, número de recuperaciones y críticas. `--show-context` añade los chunks recuperados.
-
-### 3. Consultar desde Streamlit
-
-```bash
-streamlit run src/evidencialocal/ui/streamlit_app.py
-```
-
-La interfaz permite:
-
-- consultar el estado del índice y del GGUF;
-- subir e indexar PDFs propios;
-- consultar en modo Baseline o Correctivo;
-- inspeccionar respuesta, fuentes, evidencia y críticas;
-- eliminar documentos del índice;
-- revisar la configuración efectiva.
-
-No incluye generación de datos demo, creación de PDFs sintéticos ni utilidades de exportación innecesarias para la consulta habitual.
-
-## Configuración
-
-La configuración vive en `src/evidencialocal/config/settings.py`, `configs/default.yaml` y `.env.example`.
-
-Precedencia en la CLI:
+Abro `http://127.0.0.1:8501`, elijo **Baseline** o **Corrective** y escribo una pregunta que mis documentos puedan responder. Si prefiero la terminal, puedo consultar el mismo índice:
 
 ```text
-valores por defecto < YAML indicado con --config < .env < variables de entorno del proceso
+evidencialocal ask -m baseline "¿Qué diferencia hay entre búsqueda y generación?"
+evidencialocal ask -m corrective "¿Qué diferencia hay entre búsqueda y generación?" --show-context
 ```
 
-Ejemplo:
-
-```bash
-cp configs/default.yaml configs/local.yaml
-# editar configs/local.yaml
-evidencialocal index --input data/raw --config configs/local.yaml
-evidencialocal ask "¿Qué es RAG?" --config configs/local.yaml
-```
-
-La UI usa defaults y entorno/`.env`; no dispone de selector YAML.
-
-Parámetros principales:
-
-| Variable | Default | Finalidad |
-|---|---:|---|
-| `LLAMA_CPP__N_CTX` | 8192 | Ventana total del LLM |
-| `LLAMA_CPP__MAX_TOKENS` | 512 | Máximo de tokens de salida por llamada |
-| `LLAMA_CPP__N_THREADS` | 4 | Hilos CPU de llama.cpp |
-| `EMBEDDING__DEVICE` | auto | `auto`, `cpu`, `cuda` o `mps` |
-| `EMBEDDING__BATCH_SIZE` | 32 | Lote de embeddings |
-| `INDEXING__CHUNK_SIZE` | 512 | Tokens máximos por chunk |
-| `INDEXING__CHUNK_OVERLAP` | 50 | Solape entre ventanas |
-| `RETRIEVAL__TOP_K` | 5 | Chunks por recuperación |
-| `CORRECTIVE__MAX_RETRIES` | 2 | Recuperaciones adicionales |
-| `CORRECTIVE__MAX_CONTEXT_CHUNKS` | 8 | Límite de evidencia enviada al LLM |
-
-Reconstruye el índice con `--force-reindex` si lo creaste antes de la migración a Docling o si cambias el modelo de embeddings, su dimensión, el tokenizer o el chunking.
-
-## Evaluación comparativa
-
-El repositorio incluye `datasets/evaluacion_160.jsonl` con 40 preguntas por familia (factuales, conceptuales, comparativas y sin respuesta). Para regenerarlo y obtener el PDF de los pasajes originales, sigue la [guía de ejecución remota](REMOTE_BENCHMARK_GUIDE.md). También puedes usar un JSONL propio.
-
-```jsonl
-{"id":"q1","question":"¿Qué hizo Turing para la IA?","gold_answer":"Respuesta de referencia opcional","gold_citations":[]}
-{"id":"q2","question":"¿Qué es el test de Turing?","gold_answer":null,"gold_citations":[]}
-```
-
-Ejecuta ambos modos:
-
-```bash
-evidencialocal evaluate \
-  --dataset datasets/mis_preguntas.jsonl \
-  --modes baseline,corrective \
-  --output experiments/results/experimento_01
-```
-
-Anotación humana ciega al modo:
-
-```bash
-evidencialocal export-annotations \
-  --results experiments/results/experimento_01 \
-  --output experiments/results/experimento_01/annotations.csv
-
-# Completar correctness, faithfulness, citation_precision y citation_recall (0–1).
-
-evidencialocal import-annotations \
-  --results experiments/results/experimento_01 \
-  --annotations experiments/results/experimento_01/annotations.csv
-
-evidencialocal report \
-  --results experiments/results/experimento_01 \
-  --output experiments/results/experimento_01/report.md
-```
-
-Comparte únicamente el CSV ciego con el evaluador. Conserva `annotations_mapping.json` y `results_raw.json` en el directorio privado del experimento. El reporte combina métricas de ejecución y puntuaciones humanas con 1000 remuestreos pareados e IC95% por defecto.
-
-## Estructura
-
-```text
-src/evidencialocal/
-├── config/settings.py              # defaults, YAML, entorno
-├── core/                           # modelos Pydantic y excepciones
-├── embeddings/embedder.py          # E5 y normalización
-├── retrieval/
-│   ├── document_processor.py       # PDF → chunks → embeddings por lote
-│   └── retriever.py                # búsqueda y deduplicación correctiva
-├── vectorstore/chroma_store.py     # persistencia y similitud coseno
-├── metadata/sqlite_store.py        # documentos, chunks, trazas y evaluación
-├── llm/llama_client.py             # prompts, JSON, validación y reintentos
-├── pipeline/
-│   ├── indexer.py                  # indexación idempotente y manifiesto
-│   └── rag_pipeline.py             # Baseline y Correctivo
-├── cli/                            # comandos y evaluación
-└── ui/streamlit_app.py             # interfaz web
-```
-
-## Desarrollo y verificación
-
-```bash
-pytest -q
-ruff check src tests
-ruff format --check src tests
-python -m compileall -q src tests
-```
-
-Los tests usan dobles para los modelos pesados e incluyen regresiones del bucle correctivo: uso real de `retry_query`, deduplicación con sobre-recuperación, generación final cuando no hay chunks nuevos y rechazo de respuestas que contienen solo una cita.
-
-## Limitaciones deliberadas
-
-- No hay OCR para PDFs escaneados.
-- No se usa Ollama ni un servidor HTTP para el LLM: la inferencia es directa con llama.cpp.
-- La similitud coseno ordena candidatos, pero no demuestra relevancia ni factualidad.
-- Las citas validan que el UUID pertenezca al contexto enviado; la valoración de si sustentan bien cada afirmación corresponde a la evaluación humana.
-- El crítico y el generador comparten modelo, por lo que la crítica no es una garantía independiente de corrección.
+El primer uso necesita acceso a Internet para obtener los pesos que falten, incluidos los de embeddings y los de Docling. Después, las búsquedas y las respuestas se procesan en el equipo con los archivos locales.
 
 ## Documentación
 
-- `docs/architecture.md`: arquitectura resumida.
-- `docs/usage.md`: guía operativa y resolución de problemas.
-- `REMOTE_BENCHMARK_GUIDE.md`: ejecución remota de las 320 corridas y flujo de anotación.
-
-## Licencia
-
-MIT.
+- [Arquitectura](docs/architecture.md) explica la indexación, los dos modos y la decisión de conservar o sustituir la respuesta candidata.
+- [Guía de uso](docs/usage.md) cubre la instalación, la descarga del modelo, la indexación y la resolución de problemas en Windows y Linux.

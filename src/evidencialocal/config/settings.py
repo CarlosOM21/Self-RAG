@@ -73,6 +73,7 @@ class CorrectiveSettings(BaseSettings):
     max_retries: int = Field(default=2, ge=0)
     critique_temperature: float = Field(default=0.0, ge=0)
     max_context_chunks: int = Field(default=8, ge=1)
+    rerank_context: bool = False
 
 
 class EvaluationSettings(BaseSettings):

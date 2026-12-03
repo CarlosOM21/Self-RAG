@@ -14,7 +14,6 @@ env/
 
 # Cache directories
 .mypy_cache/
-.pytest_cache/
 .ruff_cache/
 
 # IDE
@@ -33,11 +32,10 @@ data/sqlite/
 data/raw/
 data/processed/
 data/index_manifest.json
-experiments/results/
 logs/
 *.log
 
-# Models (Ollama manages its own models)
+# Model weights
 models/
 *.gguf
 *.bin
@@ -54,10 +52,18 @@ build/
 
 # Lock files (generated)
 requirements.lock.txt
-docs/defense.md
-docs/implementation_status.md
-docs/research_protocol.md
-# Documentación local detallada del proyecto
-projectflux.md
-REMOTE_BENCHMARK_GUIDE.md
-Explain.md
+
+# Pruebas, datasets y resultados de evaluación locales
+/tests/
+/datasets/
+/experiments/
+/scripts/prepare_dataset.py
+
+# Documentación de trabajo. La documentación pública se limita al README,
+# la arquitectura y la guía de uso.
+/docs/*
+!/docs/architecture.md
+!/docs/usage.md
+/projectflux.md
+/Explain.md
+/REMOTE_BENCHMARK_GUIDE.md

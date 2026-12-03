@@ -3,6 +3,7 @@
 import logging
 import re
 import time
+from itertools import chain, zip_longest
 from uuid import UUID
 
 from ..config.settings import get_settings
@@ -10,7 +11,7 @@ from ..core.exceptions import GenerationError
 from ..core.models import AskRequest, AskResponse, CritiqueResult, Mode, RetrievalResult
 from ..llm.llama_client import get_llama_client
 from ..metadata.sqlite_store import get_sqlite_store
-from ..retrieval.retriever import get_retriever
+from ..retrieval.retriever import complementary_links, get_retriever
 
 logger = logging.getLogger(__name__)
 
@@ -102,12 +103,7 @@ class RAGPipeline:
         return response
 
     def _ask_corrective(self, request: AskRequest) -> AskResponse:
-        """
-        Evalúa el contexto antes de generar y reformula la recuperación si falta evidencia.
-
-        La respuesta se genera una sola vez, cuando el crítico acepta el contexto,
-        cuando se agotan los reintentos o cuando ya no aparecen chunks nuevos.
-        """
+        """Reformula la búsqueda y conserva una respuesta inicial mientras busca evidencia."""
         start_time = time.perf_counter()
         original_question = request.question
         all_retrievals: list[list[RetrievalResult]] = []
@@ -115,6 +111,8 @@ class RAGPipeline:
         previous_queries = [original_question]
         total_tokens = 0
         retry_count = 0
+        initial_candidate = None
+        initial_context = []
 
         for attempt in range(self.corrective_settings.max_retries + 1):
             if attempt == 0:
@@ -141,7 +139,9 @@ class RAGPipeline:
                 logger.info("No hay chunks nuevos; se genera con la mejor evidencia acumulada")
                 break
 
-            context_retrievals = self._select_context(all_retrievals)
+            context_retrievals = self._select_context(
+                all_retrievals, original_question, previous_queries[1:]
+            )
             try:
                 critique_parsed, critique_tokens, critique_latency, critique_hash = (
                     self.llm.critique_context(
@@ -151,9 +151,9 @@ class RAGPipeline:
                     )
                 )
             except GenerationError as exc:
-                logger.warning("La crítica falló; se continúa con el contexto actual: %s", exc)
+                logger.warning("La crítica falló; se intentará recuperar más evidencia: %s", exc)
                 critique_parsed = {
-                    "sufficient": True,
+                    "sufficient": False,
                     "reason": "No se pudo completar la evaluación crítica",
                     "missing_aspects": [],
                     "retry_query": None,
@@ -163,11 +163,24 @@ class RAGPipeline:
                 critique_hash = ""
 
             total_tokens += critique_tokens
+            missing_aspects = [
+                aspect.strip()
+                for aspect in critique_parsed.get("missing_aspects") or []
+                if aspect.strip()
+            ]
+            retry_query = (critique_parsed.get("retry_query") or "").strip() or None
+            reported_sufficient = bool(critique_parsed.get("sufficient", True))
+            sufficient = reported_sufficient and not (missing_aspects or retry_query)
+            if reported_sufficient and not sufficient:
+                logger.warning(
+                    "Crítica incoherente: declaró el contexto suficiente pese a indicar "
+                    "datos faltantes o proponer otra búsqueda"
+                )
             critique = CritiqueResult(
-                sufficient=bool(critique_parsed.get("sufficient", True)),
+                sufficient=sufficient,
                 reason=str(critique_parsed.get("reason") or ""),
-                missing_aspects=critique_parsed.get("missing_aspects") or [],
-                retry_query=critique_parsed.get("retry_query"),
+                missing_aspects=missing_aspects,
+                retry_query=retry_query,
                 tokens_used=critique_tokens,
                 latency_ms=critique_latency,
                 model=self.settings.llama_cpp.model_path,
@@ -178,23 +191,78 @@ class RAGPipeline:
             if critique.sufficient or attempt == self.corrective_settings.max_retries:
                 break
 
+            if attempt == 0:
+                try:
+                    draft, tokens, _, _ = self.llm.generate_answer(
+                        original_question,
+                        [result.text for result in context_retrievals],
+                        [result.chunk_id for result in context_retrievals],
+                        mode="baseline",
+                    )
+                    total_tokens += tokens
+                    candidate = self._parse_generation(draft, context_retrievals)
+                    if not candidate[2]:
+                        initial_candidate = candidate
+                        initial_context = context_retrievals
+                except GenerationError as exc:
+                    total_tokens += exc.tokens_used
+                    logger.info("No se obtuvo una respuesta candidata inicial: %s", exc)
+
             next_query = self._next_query(original_question, critique, previous_queries)
             previous_queries.append(next_query)
             logger.info("Contexto insuficiente; nueva búsqueda: %s", next_query)
 
-        context_retrievals = self._select_context(all_retrievals)
         try:
+            generation_options = {}
+            if self.corrective_settings.rerank_context and complementary_links(context_retrievals):
+                generation_options["preserve_context"] = True
             parsed, generation_tokens, _, _ = self.llm.generate_answer(
                 original_question,
                 [result.text for result in context_retrievals],
                 [result.chunk_id for result in context_retrievals],
                 mode="corrective",
+                **generation_options,
             )
-        except GenerationError:
-            logger.exception("Error en la generación correctiva final")
-            raise
-        total_tokens += generation_tokens
-        answer, citations, abstained, reason = self._parse_generation(parsed, context_retrievals)
+            revised = self._parse_generation(parsed, context_retrievals)
+            total_tokens += generation_tokens
+        except GenerationError as exc:
+            if initial_candidate is None:
+                raise
+            total_tokens += exc.tokens_used
+            logger.info("Se conserva la respuesta inicial tras un fallo de generación: %s", exc)
+            revised = None
+
+        if initial_candidate is not None:
+            replace = False
+            if revised is not None and not revised[2] and revised[0] != initial_candidate[0]:
+                try:
+                    decision, tokens, _ = self.llm.compare_answers(
+                        original_question,
+                        initial_candidate[0],
+                        revised[0],
+                        [
+                            chunk.text
+                            for chunk in initial_context
+                            if chunk.chunk_id in initial_candidate[1]
+                        ],
+                        [
+                            chunk.text
+                            for chunk in context_retrievals
+                            if chunk.chunk_id in revised[1]
+                        ],
+                    )
+                    total_tokens += tokens
+                    replace = decision["improved"] and bool(decision["reason"].strip())
+                    logger.info(
+                        "Comparación de respuestas (reemplazar=%s): %s", replace, decision["reason"]
+                    )
+                except GenerationError as exc:
+                    total_tokens += exc.tokens_used
+                    logger.info("No se pudo validar la revisión: %s", exc)
+            if not replace:
+                revised, context_retrievals = initial_candidate, initial_context
+                logger.info("Se conserva la respuesta candidata inicial y su contexto")
+        answer, citations, abstained, reason = revised
 
         response = AskResponse(
             question=original_question,
@@ -215,27 +283,35 @@ class RAGPipeline:
         self._save_trace(response)
         return response
 
-    def _select_context(self, rounds: list[list[RetrievalResult]]) -> list[RetrievalResult]:
-        """Limita el contexto conservando evidencia de cada ronda, no solo de la última."""
+    def _select_context(
+        self,
+        rounds: list[list[RetrievalResult]],
+        question: str = "",
+        retry_queries: list[str] | None = None,
+    ) -> list[RetrievalResult]:
+        """Reserva espacio para la búsqueda inicial y prioriza los resultados correctivos."""
+        if not rounds:
+            return []
+
         limit = max(1, self.corrective_settings.max_context_chunks)
+        initial, *corrective = rounds
+        corrective = [results for results in corrective if results]
+        if corrective and self.corrective_settings.rerank_context:
+            return self.retriever.rerank_context(question, rounds, limit, retry_queries)
+
+        # Conserva un resultado inicial cuando el límite permite incluir cada reintento.
+        anchor = initial[:1] if len(corrective) < limit else []
+        # Intercala por posición para que otra ronda no consuma todo el espacio.
+        corrective_by_rank = chain.from_iterable(zip_longest(*corrective[-limit:]))
         selected: list[RetrievalResult] = []
         selected_ids: set[UUID] = set()
-        rank = 0
-        while len(selected) < limit:
-            added = False
-            for round_results in rounds:
-                if rank >= len(round_results):
-                    continue
-                added = True
-                result = round_results[rank]
-                if result.chunk_id not in selected_ids:
-                    selected.append(result)
-                    selected_ids.add(result.chunk_id)
-                    if len(selected) == limit:
-                        break
-            if not added:
+        for result in chain(anchor, corrective_by_rank, initial):
+            if result is None or result.chunk_id in selected_ids:
+                continue
+            selected.append(result)
+            selected_ids.add(result.chunk_id)
+            if len(selected) == limit:
                 break
-            rank += 1
         return selected
 
     @staticmethod

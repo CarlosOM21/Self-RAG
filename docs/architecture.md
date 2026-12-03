@@ -1,165 +1,90 @@
 # Arquitectura de EvidenciaLocal
 
-## Visión general
+Organicé el proyecto en tres etapas: indexar documentos, recuperar evidencia y generar la respuesta. La CLI y Streamlit llegan al mismo pipeline. Así puedo hacer una consulta desde el navegador y revisar el mismo comportamiento desde la terminal.
 
-EvidenciaLocal separa dos procesos: **indexación offline** del corpus y **consulta online** en dos modos. Toda la inferencia se ejecuta localmente.
-
-```text
-┌──────────────────────────────────────────────────────────────┐
-│                    CLI Typer / Streamlit                     │
-└──────────────────────────────┬───────────────────────────────┘
-                               │ AskRequest
-                               ▼
-┌──────────────────────────────────────────────────────────────┐
-│                         RAGPipeline                          │
-│                                                              │
-│ Baseline:   retrieve → generate → validate → respond         │
-│ Correctivo: retrieve → critique ↺ retrieve(new query)        │
-│                           → generate once → validate         │
-└───────────────┬───────────────────┬──────────────────┬───────┘
-                │                   │                  │
-                ▼                   ▼                  ▼
-        ┌──────────────┐    ┌──────────────┐   ┌──────────────┐
-        │ E5 Embedder  │    │  ChromaDB    │   │ llama.cpp    │
-        │ query/passage│    │ vectors+text │   │ GGUF local   │
-        └──────────────┘    └──────────────┘   └──────────────┘
-                                   │                  │
-                                   ▼                  ▼
-                            ┌──────────────┐   ┌──────────────┐
-                            │   SQLite     │   │ JSON schemas │
-                            │ metadata +   │   │ answer +     │
-                            │ traces/eval  │   │ critique     │
-                            └──────────────┘   └──────────────┘
+```mermaid
+flowchart TD
+    PDF[Documentos PDF] --> Docling[Docling a Markdown por página]
+    Docling --> Fragmentos[Fragmentos con UUID y página]
+    Fragmentos --> E5[Modelo de embeddings E5]
+    E5 --> Chroma[(ChromaDB)]
+    Fragmentos --> SQLite[(SQLite)]
+    UI[Streamlit o CLI] --> Pregunta[Pregunta y modo]
+    Pregunta --> Buscar[Búsqueda vectorial inicial]
+    Chroma --> Buscar
+    Buscar --> Baseline[Baseline genera con el contexto inicial]
+    Buscar --> Corrective[Corrective critica y puede volver a buscar]
+    Corrective --> Decidir[Conservar la candidata o aceptar la revisión]
+    Baseline --> Respuesta[Respuesta y citas o abstención]
+    Decidir --> Respuesta
+    Respuesta --> SQLite
 ```
 
-## Indexación
+## 1. Cómo preparo el índice
 
-```text
-PDF
-  → Indexer.index_directory
-  → SHA-256(bytes) para idempotencia
-  → DocumentProcessor.extract_pdf_pages
-  → chunk_text_by_tokens por página
-  → Embedder.encode_passages en lote
-  → ChromaStore.add_chunks
-  → SQLiteStore.upsert_document + upsert_chunks_metadata
-  → IndexManifest en SQLite
-```
+El indexador calcula un hash del PDF para identificar contenido que ya procesó. Docling convierte el documento y exporta Markdown por página. Guardo la numeración física desde 1 y activo el reconocimiento de estructura de tablas. El OCR está desactivado, así que los escaneos requieren texto reconocible antes de la indexación.
 
-Cada chunk tiene un UUID propio, UUID del documento, nombre de archivo, página, índice, número de tokens, posiciones aproximadas de caracteres y hash del texto. El UUID del chunk es la clave que une el vector, el texto y las citas.
+Divido cada página con el tokenizador del modelo de embeddings. El tamaño y el solapamiento se pueden configurar. Mantengo los offsets de texto del fragmento para conservar elementos como saltos de línea y tablas Markdown. A cada fragmento le asigno un UUID y lo relaciono con el nombre del documento y la página.
 
-## Consulta Baseline
+[El procesador de documentos](../src/evidencialocal/retrieval/document_processor.py) prepara el texto y los fragmentos. [El indexador](../src/evidencialocal/pipeline/indexer.py) coordina su registro y comprueba la compatibilidad del manifiesto con la configuración.
 
-1. `AskRequest` valida y normaliza la pregunta.
-2. `Retriever.retrieve_for_baseline` aplica el prefijo E5 `query:` y busca en Chroma.
-3. Chroma devuelve distancia coseno; `ChromaStore` la transforma en similitud `1 - distancia`.
-4. Se limita el contexto a `max_context_chunks` para proteger la ventana del LLM.
-5. `LlamaClient.generate_answer` construye mensajes system/user y solicita JSON con esquema.
-6. El pipeline extrae y filtra citas: solo se aceptan UUID presentes en el contexto enviado.
-7. Si no hay evidencia o la respuesta no es válida, se produce una abstención explícita.
-8. Se guarda una traza en SQLite y se devuelve `AskResponse`.
+| Almacén | Qué guardo | Para qué lo uso |
+|---|---|---|
+| **ChromaDB** | Texto, vector y metadatos de cada fragmento | Buscar pasajes similares a la pregunta y recuperar su texto. |
+| **SQLite** | Documentos, páginas, metadatos, manifiesto, trazas y resultados registrados | Ubicar una cita, revisar una corrida o consultar el estado de la indexación. |
 
-## Consulta Correctiva
+Uso `intfloat/multilingual-e5-small` para representar documentos y preguntas. El modelo distingue los prefijos de pasaje y consulta. ChromaDB ordena los candidatos por similitud del vector. Cambiar el modelo de embeddings o el esquema de segmentación supone reconstruir el índice asociado.
 
-```text
-previous_queries = [pregunta original]
+## 2. Qué comparten Baseline y Corrective
 
-para intento = 0 .. max_retries:
-    si intento = 0:
-        recuperar(pregunta original)
-    si no:
-        recuperar(previous_queries[-1])
-        ampliar candidatos, eliminar IDs ya vistos y cortar a top-k
+Ambos empiezan con la pregunta original y la misma búsqueda vectorial. `top_k` fija cuántos resultados solicita el recuperador. El límite de contexto decide cuántos fragmentos de esa recuperación entran al pipeline de generación. Por ejemplo, con una recuperación de cinco y un límite de cuatro, cuatro fragmentos llegan a la etapa de selección de evidencia.
 
-    si no existe evidencia acumulada:
-        abstenerse sin llamar al LLM
-    si una ronda posterior no aporta chunks:
-        salir del bucle y generar con la evidencia acumulada
+Antes de redactar, el cliente numera extractos de los fragmentos y pide al modelo que elija evidencia útil. Combina esa selección con una prioridad léxica de fuentes. Después suministra al generador el texto de los pasajes seleccionados, con los extractos pertinentes resaltados cuando están disponibles. Qwen 2.5 se ejecuta localmente mediante `llama-cpp-python`. El mismo GGUF participa en la crítica y en la comparación de respuestas.
 
-    seleccionar contexto acotado con participación de todas las rondas
-    critique_context(pregunta original, contexto)
+### Baseline
 
-    si suficiente o último intento:
-        salir del bucle
-    si no:
-        añadir retry_query (o fallback con missing_aspects) a previous_queries
+Una vez obtenido el contexto inicial, genero una respuesta, valido sus citas y guardo la corrida. Si la búsqueda está vacía o el modelo no entrega una respuesta con cita válida, devuelvo una abstención. Este modo permite ver cuánto puede responder el sistema con una sola recuperación.
 
-generate_answer(pregunta original, mejor contexto acumulado)
-validar respuesta y citas
-guardar traza
-```
+### Corrective
 
-Diferencias importantes respecto a un bucle ingenuo:
+Este modo examina primero si los fragmentos alcanzan para responder. La crítica indica si el contexto es suficiente, qué aspecto falta y qué consulta podría encontrarlo. Si dice que la evidencia basta pero a la vez propone una búsqueda o enumera aspectos faltantes, trato el contexto como insuficiente.
 
-- la reformulación modifica la **búsqueda**, nunca la pregunta usada para responder;
-- se sobre-recuperan candidatos porque el top-k nuevo podría estar ocupado por duplicados;
-- no se genera una respuesta tentativa en cada ronda;
-- si no hay chunks nuevos, todavía se ejecuta la generación final con la evidencia disponible;
-- una respuesta formada solo por `[DOC_N ID:...]` se considera inválida, no una respuesta visible.
+El cambio principal fue **conservar una candidata antes de repetir la búsqueda**. Si la primera crítica considera que falta evidencia y quedan reintentos, el sistema genera una respuesta con el contexto inicial. Si esa generación produce una respuesta sin abstención, guarda temporalmente su texto, citas y contexto.
 
-## Selección y límite de contexto
+El recuperador usa la consulta reformulada para traer resultados nuevos. Pide una lista más amplia y descarta los UUID de rondas anteriores. Si la reformulación no aporta fragmentos nuevos, puede volver a intentar con la pregunta original. El selector combina las rondas respetando el límite de contexto. Con el reordenamiento opcional activado, el sistema puede priorizar fuentes complementarias, por ejemplo cuando un pasaje menciona el título de otro. Cuando detecta ese vínculo en el contexto seleccionado, la generación final puede conservar todos esos fragmentos.
 
-`RAGPipeline._select_context` recorre las rondas por ranking de forma entrelazada: primer chunk de cada ronda, segundo de cada ronda, etc. Así evita que la última reformulación desplace toda la evidencia inicial o que la inicial impida usar los hallazgos nuevos.
+El bucle termina cuando la crítica acepta el contexto, cuando se agotan los reintentos o cuando dejan de aparecer fragmentos nuevos. Entonces el sistema genera una respuesta final a la **pregunta original**. Las reformulaciones se usan durante la recuperación.
 
-`CORRECTIVE__MAX_CONTEXT_CHUNKS` limita el número de chunks enviados al modelo. El valor por defecto es 8; con chunks de hasta 512 tokens, `n_ctx=8192` y `max_tokens=512`, deja margen para instrucciones y metadatos. Los resultados completos siguen disponibles en la traza aunque el contexto generativo esté acotado.
+| Situación al decidir | Qué devuelve el pipeline |
+|---|---|
+| La crítica inicial acepta el contexto | La generación hecha con ese contexto. |
+| Hay candidata y la revisión es distinta, válida y aprobada | La respuesta revisada y su contexto. |
+| Hay candidata y la revisión se abstiene, repite el texto o el comparador no la aprueba | La candidata con las citas y el contexto que tenía originalmente. |
+| Hubo reintentos y no se obtuvo una candidata | El resultado de la generación final, que puede ser una abstención. |
 
-## Contratos JSON
+Para aceptar una revisión, el comparador recibe los dos textos y los pasajes que cita cada uno. Su instrucción es aprobar cuando la revisión corrige un dato erróneo o completa un aspecto necesario con respaldo. El código requiere `improved: true` y un motivo no vacío. La decisión sigue siendo una estimación del modelo. Puedo comprobarla al leer los pasajes citados y los motivos que quedaron en el registro.
 
-Respuesta:
+[Pipeline RAG](../src/evidencialocal/pipeline/rag_pipeline.py) · [Recuperador](../src/evidencialocal/retrieval/retriever.py) · [Cliente llama.cpp](../src/evidencialocal/llm/llama_client.py)
+
+## 3. Cómo valido respuestas y guardo trazas
+
+El cliente espera un objeto JSON con estos campos:
 
 ```json
 {
-  "answer": "Texto completo en lenguaje natural",
-  "citations": ["uuid-de-un-chunk"],
+  "answer": "La respuesta a la pregunta.",
+  "citations": ["c931e3c1-b7fb-4cf1-9ff7-56057fd15537"],
   "abstained": false,
   "abstention_reason": null
 }
 ```
 
-Crítica:
+Valido el formato y acepto citas que correspondan a los pasajes que recibió el generador. Si se agotan los reintentos de formato o la respuesta no conserva citas válidas, registro el motivo de la abstención. La comprobación de un UUID verifica su procedencia. El respaldo de una afirmación se comprueba leyendo el texto del pasaje.
 
-```json
-{
-  "sufficient": false,
-  "reason": "Falta una contribución concreta",
-  "missing_aspects": ["test de Turing"],
-  "retry_query": "test de Turing contribución inteligencia artificial"
-}
-```
+La respuesta conserva el modo, la pregunta y sus citas. La traza de SQLite registra las rondas de recuperación, críticas, latencia y tokens. Los resultados de evaluación también guardan el contexto asociado a la respuesta elegida. Si queda la candidata inicial, se conserva la asociación con su contexto. Las rondas adicionales se pueden inspeccionar en la traza.
 
-`LlamaClient` valida campos, tipos y contenido mínimo. Una salida malformada o una respuesta no abstenida formada solo por una cita provoca un nuevo intento con una instrucción de corrección. Después de los intentos se eleva `GenerationError`; no se presenta JSON crudo como si fuera una respuesta.
+## 4. Cómo se conectan la CLI y Streamlit
 
-## Persistencia
+La CLI indexa PDFs, revisa el entorno y consulta el pipeline. Streamlit ofrece un selector de modo, una caja de preguntas y un historial de sesión con las fuentes debajo de cada respuesta. Cada consulta crea una petición nueva con la pregunta y el modo. La recuperación usa la configuración efectiva del proyecto.
 
-### ChromaDB
-
-- Colección persistente `evidencialocal`.
-- Espacio coseno (`hnsw:space=cosine`).
-- Documento: texto del chunk.
-- Embedding: lista de 384 valores con el modelo por defecto.
-- Metadata: procedencia y posición del chunk.
-
-### SQLite
-
-Tablas principales:
-
-- `documents`: identidad, ruta, hash, estado y páginas;
-- `chunks`: metadatos y relación con documentos;
-- `index_manifest`: configuración y totales serializados;
-- `traces`: consulta, respuesta, rondas, críticas, latencias y tokens;
-- `evaluation_results`: resultados por muestra y modo;
-- `experiment_manifest`: configuración y progreso de evaluaciones.
-
-SQLite usa WAL si está habilitado y claves foráneas siempre. Las escrituras de metadatos de chunks de un documento se agrupan en una transacción.
-
-## Configuración y rutas
-
-- Defaults: `Settings` y clases anidadas en `config/settings.py`.
-- YAML: solo cuando la CLI recibe `--config`.
-- Entorno: `.env` y variables del proceso con separador `__`.
-- Precedencia: defaults < YAML < `.env` < entorno.
-- `data/chroma`: vectores persistentes.
-- `data/sqlite/metadata.db`: metadatos y trazas.
-- `data/raw`: corpus PDF local.
-- `experiments/results`: resultados de evaluación.
-- GGUF relativo: resuelto desde la raíz del proyecto.
+En la instalación por defecto, ChromaDB utiliza `data/chroma` y SQLite `data/sqlite/metadata.db`. El GGUF predeterminado es Qwen 2.5 7B Instruct Q4_K_M. Puedo elegir otro peso y otras rutas en `.env`. Así la CLI y Streamlit pueden compartirlos cuando se ejecutan desde la misma carpeta. Los índices, los documentos locales y los pesos se guardan fuera del control de versiones. [Configuración y puesta en marcha en Windows y Linux](usage.md)
